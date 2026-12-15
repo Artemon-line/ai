@@ -347,6 +347,54 @@ fn vertex_gemini_prompt_block_with_empty_candidates_array_delivers_envelope() {
 }
 
 #[test]
+fn vertex_gemini_prompt_block_with_split_delivery_delivers_envelope() {
+    // leseb's split-delivery reproduction: the upstream flushes its 200
+    // chunked header, pauses, and only then sends the prompt-block body.
+    // Core's response-header hold keeps the downstream header uncommitted
+    // until the buffered body completes, so the adapter's end-of-stream
+    // rejection still replaces the whole response instead of committing the
+    // 200 and truncating with zero body bytes.
+    let blocked = r#"{"promptFeedback":{"blockReason":"OTHER"}}"#.to_owned();
+    let backend = Backend::chunked(vec![blocked])
+        .chunk_delay(std::time::Duration::from_millis(300))
+        .start_with_shutdown();
+    let proxy_port = free_port();
+    let config = load_example_config(
+        "vertex/chat-completions-to-gemini.yaml",
+        proxy_port,
+        HashMap::from([("127.0.0.1:3000", backend.port())]),
+    );
+    let proxy = start_proxy(&config);
+
+    let raw = http_send(proxy.addr(), &json_post("/v1/chat/completions", CHAT_REQUEST));
+    let body = parse_body(&raw);
+    assert_eq!(
+        parse_status(&raw),
+        500,
+        "split-delivery prompt block must surface as the adapter's 500, got: {body}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("error body should be valid JSON");
+    let error = parsed
+        .get("error")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or_else(|| panic!("error envelope expected, got: {body}"));
+    assert_eq!(error.get("type"), Some(&serde_json::json!("server_error")));
+    assert!(
+        error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| m.contains("blockReason: OTHER")),
+        "message must name the provider's block reason, got: {body}"
+    );
+    assert!(
+        parsed.get("detail").is_none(),
+        "RFC 9457 §3 problem details must not be served instead of the OpenAI envelope: {body}"
+    );
+
+    drop(proxy);
+}
+
+#[test]
 fn vertex_gemini_unreachable_backend_keeps_the_openai_error_shape() {
     // `ai_operation` in the example installs the OpenAI formatter, so a
     // proxy-generated failure (nothing listens on the backend port) is
